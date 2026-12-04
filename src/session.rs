@@ -8,11 +8,11 @@ use crate::{
     CollabError, CollabResult, Document, DocumentState, PresenceManager, ReplicaId, SyncMessage,
     SyncProtocol, SyncState, SyncStats, UserPresence, VectorClock,
 };
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
@@ -33,7 +33,7 @@ pub struct CollabSession {
     /// Session state
     state: Arc<RwLock<SessionState>>,
     /// Created timestamp
-    created_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
     /// Sync protocol handler that backs state transfer for joining peers
     sync: Arc<Mutex<SyncProtocol>>,
     /// Accumulated sync statistics for this session
@@ -83,7 +83,8 @@ pub struct SessionState {
     /// Total operations processed
     pub operations_count: u64,
     /// Last activity timestamp
-    pub last_activity: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339")]
+    pub last_activity: OffsetDateTime,
     /// Vector clock for session
     pub vclock: VectorClock,
 }
@@ -94,7 +95,7 @@ impl Default for SessionState {
             status: SessionStatus::Active,
             client_count: 0,
             operations_count: 0,
-            last_activity: Utc::now(),
+            last_activity: OffsetDateTime::now_utc(),
             vclock: VectorClock::new(),
         }
     }
@@ -123,9 +124,9 @@ pub struct ClientConnection {
     /// User presence
     pub presence: UserPresence,
     /// Connected timestamp
-    pub connected_at: DateTime<Utc>,
+    pub connected_at: OffsetDateTime,
     /// Last message timestamp
-    pub last_message: DateTime<Utc>,
+    pub last_message: OffsetDateTime,
     /// Operations sent
     pub ops_sent: u64,
     /// Operations received
@@ -186,7 +187,7 @@ impl CollabSession {
             events,
             clients: DashMap::new(),
             state: Arc::new(RwLock::new(SessionState::default())),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             sync: Arc::new(Mutex::new(SyncProtocol::new(replica))),
             sync_stats: Arc::new(RwLock::new(SyncStats::default())),
         }
@@ -246,8 +247,8 @@ impl CollabSession {
         let connection = ClientConnection {
             replica_id,
             presence: presence.clone(),
-            connected_at: Utc::now(),
-            last_message: Utc::now(),
+            connected_at: OffsetDateTime::now_utc(),
+            last_message: OffsetDateTime::now_utc(),
             ops_sent: 0,
             ops_received: 0,
         };
@@ -261,7 +262,7 @@ impl CollabSession {
         {
             let mut state = self.state.write().await;
             state.client_count = self.clients.len();
-            state.last_activity = Utc::now();
+            state.last_activity = OffsetDateTime::now_utc();
         }
 
         // Broadcast join event
@@ -286,7 +287,7 @@ impl CollabSession {
         {
             let mut state = self.state.write().await;
             state.client_count = self.clients.len();
-            state.last_activity = Utc::now();
+            state.last_activity = OffsetDateTime::now_utc();
         }
 
         // Broadcast leave event
@@ -348,7 +349,7 @@ impl CollabSession {
     /// Touch the session's last-activity timestamp.
     async fn touch_activity(&self) {
         let mut state = self.state.write().await;
-        state.last_activity = Utc::now();
+        state.last_activity = OffsetDateTime::now_utc();
     }
 
     /// Record and broadcast a document change made by a replica.
@@ -364,13 +365,13 @@ impl CollabSession {
         // Track the sending client's outbound operation count.
         if let Some(mut client) = self.clients.get_mut(&replica_id) {
             client.ops_sent += 1;
-            client.last_message = Utc::now();
+            client.last_message = OffsetDateTime::now_utc();
         }
 
         {
             let mut state = self.state.write().await;
             state.operations_count += 1;
-            state.last_activity = Utc::now();
+            state.last_activity = OffsetDateTime::now_utc();
             state.vclock.increment(replica_id);
         }
 
@@ -444,7 +445,7 @@ impl CollabSession {
         {
             let mut s = self.sync_stats.write().await;
             s.messages_received += 1;
-            s.last_sync = Some(Utc::now());
+            s.last_sync = Some(OffsetDateTime::now_utc());
         }
 
         match msg {
@@ -476,7 +477,7 @@ impl CollabSession {
                     {
                         let mut st = self.state.write().await;
                         st.vclock.merge(&vclock);
-                        st.last_activity = Utc::now();
+                        st.last_activity = OffsetDateTime::now_utc();
                     }
                     let mut s = self.sync_stats.write().await;
                     s.operations_synced += 1;
@@ -520,7 +521,8 @@ impl CollabSession {
         let last = self.sync_stats.read().await.last_sync;
         match last {
             Some(t) => {
-                (Utc::now() - t).num_milliseconds().max(0) as u64 >= self.config.sync_interval_ms
+                (OffsetDateTime::now_utc() - t).whole_milliseconds().max(0) as u64
+                    >= self.config.sync_interval_ms
             }
             None => true,
         }
@@ -530,7 +532,9 @@ impl CollabSession {
     /// (no connected clients and no activity within the timeout).
     pub async fn is_idle(&self) -> bool {
         let state = self.state.read().await;
-        let idle_for = (Utc::now() - state.last_activity).num_seconds().max(0) as u64;
+        let idle_for = (OffsetDateTime::now_utc() - state.last_activity)
+            .whole_seconds()
+            .max(0) as u64;
         state.client_count == 0 && idle_for >= self.config.idle_timeout_secs
     }
 
@@ -565,9 +569,11 @@ pub struct SessionInfo {
     /// Total operations
     pub operations_count: u64,
     /// Created timestamp
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Last activity
-    pub last_activity: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339")]
+    pub last_activity: OffsetDateTime,
 }
 
 /// Session manager for handling multiple sessions
@@ -644,7 +650,12 @@ impl SessionManager {
 
     /// Clean up idle sessions
     pub async fn cleanup_idle(&self, max_idle_secs: u64) {
-        let cutoff = Utc::now() - chrono::Duration::seconds(max_idle_secs as i64);
+        // A timeout reaching before the earliest representable instant means
+        // no session can be idle long enough.
+        let max_idle = time::Duration::seconds(i64::try_from(max_idle_secs).unwrap_or(i64::MAX));
+        let Some(cutoff) = OffsetDateTime::now_utc().checked_sub(max_idle) else {
+            return;
+        };
         let mut to_remove = Vec::new();
 
         for entry in self.sessions.iter() {
@@ -677,6 +688,40 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_session_info_wire_format_is_unchanged() {
+        let json = concat!(
+            r#"{"id":"00000000-0000-0000-0000-000000000001","document_id":"doc-1","#,
+            r#""client_count":2,"status":"Active","operations_count":7,"#,
+            r#""created_at":"2026-01-02T03:04:05Z","#,
+            r#""last_activity":"2026-01-02T03:04:06.500Z"}"#
+        );
+        let info: SessionInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            info.created_at,
+            time::macros::datetime!(2026-01-02 03:04:05 UTC)
+        );
+        assert_eq!(
+            info.last_activity,
+            time::macros::datetime!(2026-01-02 03:04:06.5 UTC)
+        );
+        assert_eq!(serde_json::to_string(&info).unwrap(), json);
+    }
+
+    #[test]
+    fn test_session_state_wire_format_is_unchanged() {
+        let json = concat!(
+            r#"{"status":"Paused","client_count":0,"operations_count":3,"#,
+            r#""last_activity":"2026-01-02T03:04:05.123456Z","vclock":{"clocks":{}}}"#
+        );
+        let state: SessionState = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            state.last_activity,
+            time::macros::datetime!(2026-01-02 03:04:05.123456 UTC)
+        );
+        assert_eq!(serde_json::to_string(&state).unwrap(), json);
+    }
 
     #[tokio::test]
     async fn test_session_join_leave() {
