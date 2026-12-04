@@ -4,11 +4,11 @@
 //! real-time awareness information.
 
 use crate::ReplicaId;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 /// User presence information
@@ -31,7 +31,8 @@ pub struct UserPresence {
     /// Custom metadata
     pub metadata: HashMap<String, serde_json::Value>,
     /// Last activity timestamp
-    pub last_seen: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339")]
+    pub last_seen: OffsetDateTime,
 }
 
 impl UserPresence {
@@ -46,13 +47,13 @@ impl UserPresence {
             cursor: None,
             selection: None,
             metadata: HashMap::new(),
-            last_seen: Utc::now(),
+            last_seen: OffsetDateTime::now_utc(),
         }
     }
 
     /// Update last seen timestamp
     pub fn touch(&mut self) {
-        self.last_seen = Utc::now();
+        self.last_seen = OffsetDateTime::now_utc();
     }
 
     /// Set cursor position
@@ -93,8 +94,8 @@ impl UserPresence {
 
     /// Check if user is considered online
     pub fn is_online(&self, timeout: Duration) -> bool {
-        let elapsed = Utc::now().signed_duration_since(self.last_seen);
-        elapsed < chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::seconds(30))
+        let elapsed = OffsetDateTime::now_utc() - self.last_seen;
+        elapsed < timeout
     }
 }
 
@@ -303,8 +304,14 @@ impl PresenceManager {
     /// Clean up stale users
     pub async fn cleanup_stale(&self, max_age: Duration) {
         let mut users = self.users.write().await;
-        let cutoff =
-            Utc::now() - chrono::Duration::from_std(max_age).unwrap_or(chrono::Duration::hours(1));
+        // A `max_age` reaching before the earliest representable instant
+        // means no user can be stale.
+        let Some(cutoff) = time::Duration::try_from(max_age)
+            .ok()
+            .and_then(|max_age| OffsetDateTime::now_utc().checked_sub(max_age))
+        else {
+            return;
+        };
 
         users.retain(|_, u| u.last_seen > cutoff);
     }
@@ -314,7 +321,7 @@ impl PresenceManager {
         let users = self.users.read().await;
         PresenceSnapshot {
             users: users.values().cloned().collect(),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         }
     }
 }
@@ -331,7 +338,8 @@ pub struct PresenceSnapshot {
     /// All user presences
     pub users: Vec<UserPresence>,
     /// Snapshot timestamp
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339")]
+    pub timestamp: OffsetDateTime,
 }
 
 impl PresenceSnapshot {
@@ -383,6 +391,51 @@ pub enum PresenceEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CHRONO_PRESENCE_JSON: &str = concat!(
+        r#"{"replica_id":"00000000-0000-0000-0000-000000000001","user_id":"u1","#,
+        r#""name":"Alice","color":"hsl(0, 70%, 50%)","status":"Active","cursor":null,"#,
+        r#""selection":null,"metadata":{},"last_seen":"2026-01-02T03:04:05.120Z"}"#
+    );
+
+    #[test]
+    fn test_user_presence_wire_format_is_unchanged() {
+        let presence: UserPresence = serde_json::from_str(CHRONO_PRESENCE_JSON).unwrap();
+        assert_eq!(
+            presence.last_seen,
+            time::macros::datetime!(2026-01-02 03:04:05.12 UTC)
+        );
+        assert_eq!(
+            serde_json::to_string(&presence).unwrap(),
+            CHRONO_PRESENCE_JSON
+        );
+    }
+
+    #[test]
+    fn test_presence_snapshot_wire_format_is_unchanged() {
+        let snapshot = PresenceSnapshot {
+            users: vec![],
+            timestamp: time::macros::datetime!(2026-01-02 03:04:05.000000001 UTC),
+        };
+        let json = r#"{"users":[],"timestamp":"2026-01-02T03:04:05.000000001Z"}"#;
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), json);
+        let back: PresenceSnapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(back.timestamp, snapshot.timestamp);
+    }
+
+    #[test]
+    fn test_cleanup_stale_cutoff() {
+        tokio_test::block_on(async {
+            let manager = PresenceManager::new();
+            let mut presence = UserPresence::new(ReplicaId::new(), "u1", "Alice");
+            presence.last_seen -= Duration::from_secs(3600);
+            manager.update(presence).await;
+            manager.cleanup_stale(Duration::MAX).await;
+            assert_eq!(manager.count().await, 1);
+            manager.cleanup_stale(Duration::from_secs(60)).await;
+            assert_eq!(manager.count().await, 0);
+        });
+    }
 
     #[test]
     fn test_user_presence() {

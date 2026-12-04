@@ -8,6 +8,7 @@ use crate::{CollabError, CollabResult, LogicalClock, ReplicaId, VectorClock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 #[cfg(feature = "text")]
@@ -77,16 +78,18 @@ pub struct Document {
     /// Document version
     version: u64,
     /// Created timestamp
-    created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::rfc3339")]
+    created_at: OffsetDateTime,
     /// Updated timestamp
-    updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::rfc3339")]
+    updated_at: OffsetDateTime,
 }
 
 impl Document {
     /// Create a new document
     pub fn new(id: impl Into<String>) -> Self {
         let replica = ReplicaId::new();
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         Self {
             id: id.into(),
@@ -102,7 +105,7 @@ impl Document {
 
     /// Create a document with a specific replica ID
     pub fn with_replica(id: impl Into<String>, replica: ReplicaId) -> Self {
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         Self {
             id: id.into(),
@@ -135,7 +138,7 @@ impl Document {
     /// return the new version number.
     pub fn bump_version(&mut self) -> u64 {
         self.version += 1;
-        self.updated_at = chrono::Utc::now();
+        self.updated_at = OffsetDateTime::now_utc();
         self.version
     }
 
@@ -143,7 +146,7 @@ impl Document {
     fn tick(&mut self) -> LogicalClock {
         self.vclock.increment(self.replica);
         self.version += 1;
-        self.updated_at = chrono::Utc::now();
+        self.updated_at = OffsetDateTime::now_utc();
         self.clock.tick()
     }
 
@@ -422,6 +425,41 @@ pub fn shared_document(doc: Document) -> SharedDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The JSON a 0.7 (chrono-based) peer produced for a document. It must
+    /// still load and re-serialise to the same bytes.
+    const CHRONO_DOCUMENT_JSON: &str = concat!(
+        r#"{"id":"doc-1","replica":"00000000-0000-0000-0000-000000000001","#,
+        r#""clock":{"counter":0,"replica":"00000000-0000-0000-0000-000000000001"},"#,
+        r#""vclock":{"clocks":{}},"fields":{},"version":0,"#,
+        r#""created_at":"2026-01-02T03:04:05Z","#,
+        r#""updated_at":"2026-01-02T03:04:05.123400Z"}"#
+    );
+
+    #[test]
+    fn test_document_wire_format_is_unchanged() {
+        let doc = Document::from_json(CHRONO_DOCUMENT_JSON).unwrap();
+        assert_eq!(
+            doc.created_at,
+            time::macros::datetime!(2026-01-02 03:04:05 UTC)
+        );
+        assert_eq!(
+            doc.updated_at,
+            time::macros::datetime!(2026-01-02 03:04:05.1234 UTC)
+        );
+        assert_eq!(doc.to_json().unwrap(), CHRONO_DOCUMENT_JSON);
+    }
+
+    #[test]
+    fn test_document_timestamps_with_offset_load_as_utc() {
+        let json = CHRONO_DOCUMENT_JSON.replace("03:04:05Z", "05:04:05+02:00");
+        let doc = Document::from_json(&json).unwrap();
+        assert_eq!(
+            doc.created_at,
+            time::macros::datetime!(2026-01-02 03:04:05 UTC)
+        );
+        assert_eq!(doc.to_json().unwrap(), CHRONO_DOCUMENT_JSON);
+    }
 
     #[test]
     fn test_document_string_fields() {

@@ -9,6 +9,25 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
+### Changed
+
+- **Breaking:** replaced `chrono` with `time` 0.3 (`chrono` is unmaintained, RUSTSEC-2026-0543). Every public timestamp is now a `time::OffsetDateTime` (always UTC) instead of `chrono::DateTime<chrono::Utc>`:
+  - `UserPresence::last_seen`, `PresenceSnapshot::timestamp`
+  - `SessionState::last_activity`, `SessionInfo::created_at`, `SessionInfo::last_activity`
+  - `ClientConnection::connected_at`, `ClientConnection::last_message`
+  - `PendingOp::received_at`
+  - `SyncStats::last_sync` (`Option<DateTime<Utc>>` → `Option<OffsetDateTime>`)
+
+  The serde wire format is unchanged: timestamps (including `Document`'s private `created_at`/`updated_at`) are still written byte-for-byte as chrono wrote them (RFC 3339, UTC, `Z`, 0/3/6/9 fractional digits), and JSON produced by earlier versions, or any RFC 3339 value, still deserialises. Users only need to switch code that reads or builds these fields from `chrono` to `time` (e.g. `Utc::now()` → `OffsetDateTime::now_utc()`). `PresenceManager::cleanup_stale` and `SessionManager::cleanup_idle` now treat an age too large to represent as "nothing is stale" instead of falling back to one hour (presence) or wrapping (sessions).
+- Raised the MSRV to Rust 1.100 (`rust-version = "1.100"`); the CI MSRV job now checks on 1.100.0.
+
+### Removed
+
+- Dropped unused dependencies: `armature-core`, `armature-log`, `armature-websocket`, `async-trait`, `bytes`, `ropey`.
+- **Breaking:** removed the no-op feature `websocket` (also dropped from `full`).
+
 ## [0.7.0] - 2026-10-29
 
 ### Changed

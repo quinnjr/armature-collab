@@ -5,6 +5,7 @@
 use crate::{CollabError, CollabResult, ReplicaId, VectorClock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Sync message types
@@ -174,7 +175,7 @@ pub struct PendingOp {
     /// Required dependencies
     pub deps: Vec<Uuid>,
     /// Received timestamp
-    pub received_at: chrono::DateTime<chrono::Utc>,
+    pub received_at: OffsetDateTime,
 }
 
 impl OperationBuffer {
@@ -493,7 +494,7 @@ impl SyncProtocol {
     pub fn handle_message(&mut self, msg: SyncMessage) -> CollabResult<Vec<SyncMessage>> {
         let mut responses = Vec::new();
         self.stats.messages_received += 1;
-        self.stats.last_sync = Some(chrono::Utc::now());
+        self.stats.last_sync = Some(OffsetDateTime::now_utc());
 
         match msg {
             SyncMessage::SyncRequest {
@@ -523,7 +524,7 @@ impl SyncProtocol {
                     id: op_id,
                     data,
                     deps, // real causal dependencies carried by the message
-                    received_at: chrono::Utc::now(),
+                    received_at: OffsetDateTime::now_utc(),
                 };
 
                 self.buffer.add(pending);
@@ -568,7 +569,7 @@ impl SyncProtocol {
         self.vclock.increment(self.replica_id);
         self.stats.messages_sent += 1;
         self.stats.operations_synced += 1;
-        self.stats.last_sync = Some(chrono::Utc::now());
+        self.stats.last_sync = Some(OffsetDateTime::now_utc());
 
         SyncMessage::Operation {
             replica_id: self.replica_id,
@@ -619,12 +620,36 @@ pub struct SyncStats {
     /// Sync latency (ms)
     pub latency_ms: f64,
     /// Last sync timestamp
-    pub last_sync: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "crate::rfc3339::option")]
+    pub last_sync: Option<OffsetDateTime>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sync_stats_wire_format_is_unchanged() {
+        let json = concat!(
+            r#"{"messages_sent":1,"messages_received":2,"operations_synced":3,"#,
+            r#""bytes_sent":4,"bytes_received":5,"latency_ms":1.5,"#,
+            r#""last_sync":"2026-01-02T03:04:05.100Z"}"#
+        );
+        let stats: SyncStats = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            stats.last_sync,
+            Some(time::macros::datetime!(2026-01-02 03:04:05.1 UTC))
+        );
+        assert_eq!(serde_json::to_string(&stats).unwrap(), json);
+
+        let never = concat!(
+            r#"{"messages_sent":0,"messages_received":0,"operations_synced":0,"#,
+            r#""bytes_sent":0,"bytes_received":0,"latency_ms":0.0,"last_sync":null}"#
+        );
+        assert_eq!(serde_json::to_string(&SyncStats::default()).unwrap(), never);
+        let back: SyncStats = serde_json::from_str(never).unwrap();
+        assert_eq!(back.last_sync, None);
+    }
 
     #[test]
     fn test_operation_buffer() {
@@ -634,7 +659,7 @@ mod tests {
             id: Uuid::new_v4(),
             data: vec![],
             deps: vec![],
-            received_at: chrono::Utc::now(),
+            received_at: OffsetDateTime::now_utc(),
         };
 
         buffer.add(op1.clone());
@@ -663,7 +688,7 @@ mod tests {
     #[test]
     fn test_operation_buffer_evicts_oldest() {
         let mut buffer = OperationBuffer::new(4);
-        let base = chrono::Utc::now();
+        let base = OffsetDateTime::now_utc();
 
         let mut ids = Vec::new();
         for i in 0..4 {
@@ -673,7 +698,7 @@ mod tests {
                 id,
                 data: vec![],
                 deps: vec![],
-                received_at: base + chrono::Duration::seconds(i),
+                received_at: base + time::Duration::seconds(i),
             });
         }
         assert_eq!(buffer.pending_count(), 4);
@@ -684,7 +709,7 @@ mod tests {
             id: newest,
             data: vec![],
             deps: vec![],
-            received_at: base + chrono::Duration::seconds(100),
+            received_at: base + time::Duration::seconds(100),
         });
 
         // The two oldest must be gone; the newest arrival must be retained.
@@ -705,7 +730,7 @@ mod tests {
             id: Uuid::new_v4(),
             data: vec![],
             deps: vec![dep],
-            received_at: chrono::Utc::now(),
+            received_at: OffsetDateTime::now_utc(),
         };
         buffer.add(op.clone());
 
@@ -731,7 +756,7 @@ mod tests {
             id: Uuid::new_v4(),
             data: vec![],
             deps: vec![dep],
-            received_at: chrono::Utc::now(),
+            received_at: OffsetDateTime::now_utc(),
         };
         buffer.add(op.clone());
 
@@ -757,7 +782,7 @@ mod tests {
         let mut buffer = OperationBuffer::new(100);
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         // B depends on A, but B is added FIRST.
         buffer.add(PendingOp {
@@ -788,7 +813,7 @@ mod tests {
         const CHAIN: usize = 500;
 
         let mut buffer = OperationBuffer::new(10_000);
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
         let ids: Vec<Uuid> = (0..CHAIN).map(|_| Uuid::new_v4()).collect();
 
         // op[k] depends on op[k - 1]; added last-to-first, so every add sits in
@@ -817,7 +842,7 @@ mod tests {
     #[test]
     fn test_ready_leaves_ops_with_unbuffered_deps_pending() {
         let mut buffer = OperationBuffer::new(100);
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
         let missing = Uuid::new_v4();
         let stuck = Uuid::new_v4();
         let free = Uuid::new_v4();
@@ -857,7 +882,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 data: vec![],
                 deps: vec![],
-                received_at: chrono::Utc::now(),
+                received_at: OffsetDateTime::now_utc(),
             });
             buffer.ready();
         }
@@ -870,7 +895,7 @@ mod tests {
     #[test]
     fn test_applied_limit_evicts_oldest_but_keeps_live_deps() {
         let mut buffer = OperationBuffer::new(100).with_applied_limit(3);
-        let now = chrono::Utc::now();
+        let now = OffsetDateTime::now_utc();
 
         let live_dep = Uuid::new_v4();
         buffer.mark_applied(live_dep);

@@ -65,6 +65,7 @@ pub mod crdt;
 pub mod document;
 pub mod error;
 pub mod presence;
+mod rfc3339;
 pub mod session;
 pub mod sync;
 
